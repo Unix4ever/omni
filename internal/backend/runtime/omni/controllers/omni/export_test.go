@@ -31,8 +31,10 @@ func (ctrl *VersionsController) FilterKubernetesVersions(versions []string) []st
 	return ctrl.filterKubernetesVersions(versions)
 }
 
-func GetMachineSetNodeSortFunction(machineStatuses map[resource.ID]*system.ResourceLabels[*omni.MachineStatus]) func(a, b *omni.MachineSetNode) int {
-	return getSortFunction(machineStatuses)
+func GetMachineSetNodeSortFunction(
+	machineStatuses map[resource.ID]*system.ResourceLabels[*omni.MachineStatus], deleteRequestIDs map[string]struct{},
+) func(a, b *omni.MachineSetNode) int {
+	return getSortFunction(machineStatuses, deleteRequestIDs)
 }
 
 func StripTalosAPIAccessOSAdminRole(cfg config.Provider) (config.Provider, error) {

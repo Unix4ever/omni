@@ -15,6 +15,7 @@ import (
 	"github.com/cosi-project/runtime/pkg/safe"
 	"github.com/cosi-project/runtime/pkg/state"
 	"github.com/siderolabs/gen/xerrors"
+	"github.com/siderolabs/gen/xslices"
 	"go.uber.org/zap"
 	"k8s.io/apimachinery/pkg/util/rand"
 
@@ -51,6 +52,9 @@ func NewMachineRequestSetStatusController() *MachineRequestSetStatusController {
 		),
 		qtransform.WithExtraMappedInput[*machineStatusLabels](
 			mapMachineToMachineRequest,
+		),
+		qtransform.WithExtraMappedInput[*omni.MachineSetScaleRequest](
+			qtransform.MapperSameID[*omni.MachineRequestSet](),
 		),
 		qtransform.WithExtraMappedInput[*infra.Provider](
 			func(ctx context.Context, logger *zap.Logger, r controller.QRuntime, ptr controller.ReducedResourceMetadata) ([]resource.Pointer, error) {
@@ -142,12 +146,35 @@ func (h *machineRequestSetStatusHandler) reconcileRequests(ctx context.Context, 
 ) error {
 	machineStatuses := toMap(machineStatusList)
 
-	diff := int(machineRequestSet.TypedSpec().Value.MachineCount) - len(machineRequests)
-	if diff < 0 {
-		return scaleDown(ctx, r, machineRequests, machineStatuses, -diff)
+	deleteRequestIDs, err := scaleRequestDeleteIDs(ctx, r, machineRequestSet.Metadata().ID())
+	if err != nil {
+		return err
 	}
 
-	return h.scaleUp(ctx, r, machineRequestSet, diff)
+	diff := int(machineRequestSet.TypedSpec().Value.MachineCount) - len(machineRequests)
+	if diff < 0 {
+		err = scaleDown(ctx, r, machineRequests, machineStatuses, deleteRequestIDs, -diff)
+	} else {
+		err = h.scaleUp(ctx, r, machineRequestSet, diff)
+	}
+
+	return err
+}
+
+// scaleRequestDeleteIDs returns the machine requests the cluster autoscaler picked for removal.
+//
+// The machine request set has the same ID as its machine set, and so does the scale request.
+func scaleRequestDeleteIDs(ctx context.Context, r controller.Reader, machineSetID string) (map[string]struct{}, error) {
+	scaleRequest, err := safe.ReaderGetByID[*omni.MachineSetScaleRequest](ctx, r, machineSetID)
+	if err != nil {
+		if state.IsNotFoundError(err) {
+			return map[string]struct{}{}, nil
+		}
+
+		return nil, err
+	}
+
+	return xslices.ToSet(scaleRequest.TypedSpec().Value.DeleteRequestIds), nil
 }
 
 func (h *machineRequestSetStatusHandler) scaleUp(ctx context.Context, r controller.ReaderWriter, machineRequestSet *omni.MachineRequestSet, count int) error {
@@ -182,9 +209,79 @@ func (h *machineRequestSetStatusHandler) scaleUp(ctx context.Context, r controll
 	return nil
 }
 
-func scaleDown(ctx context.Context, r controller.ReaderWriter, machineRequests []*infra.MachineRequest, machineStatuses map[resource.ID]*machineStatusLabels, count int) error {
-	inUse := make(map[resource.ID]struct{}, len(machineStatuses))
-	isCp := make(map[resource.ID]struct{}, len(machineStatuses))
+func scaleDown(ctx context.Context, r controller.ReaderWriter, machineRequests []*infra.MachineRequest, machineStatuses map[resource.ID]*machineStatusLabels,
+	deleteRequestIDs map[string]struct{}, count int,
+) error {
+	inUse, isCp := machineRequestsUsage(machineRequests, machineStatuses)
+
+	compareFlags := func(flags map[resource.ID]struct{}, a, b *infra.MachineRequest) int {
+		_, aflag := flags[a.Metadata().ID()]
+		_, bflag := flags[b.Metadata().ID()]
+
+		if aflag && !bflag {
+			return 1
+		}
+
+		if bflag && !aflag {
+			return -1
+		}
+
+		return 0
+	}
+
+	// sort by the cluster autoscaler pick first, then by in use,
+	// then if both are in use compare by the role, control planes should go last
+	// the last check is by the creation time
+	slices.SortFunc(machineRequests, func(a, b *infra.MachineRequest) int {
+		// the arguments are swapped, so the requests picked by the cluster autoscaler sort first:
+		// no other request is removed in their place
+		if val := compareFlags(deleteRequestIDs, b, a); val != 0 {
+			return val
+		}
+
+		if val := compareFlags(inUse, a, b); val != 0 {
+			return val
+		}
+
+		if val := compareFlags(isCp, a, b); val != 0 {
+			return val
+		}
+
+		return a.Metadata().Created().Compare(b.Metadata().Created())
+	})
+
+	for i, request := range machineRequests {
+		if i >= count {
+			return nil
+		}
+
+		_, picked := deleteRequestIDs[request.Metadata().ID()]
+
+		// the machine set node controller removes the machine of a picked request from the cluster first,
+		// the request is removed once its machine is no longer in use, so the machine is not deprovisioned while in the cluster
+		if _, used := inUse[request.Metadata().ID()]; used && picked {
+			continue
+		}
+
+		var machine *machineStatusLabels
+
+		machineID, ok := request.Metadata().Labels().Get(omni.LabelMachine)
+		if ok {
+			machine = system.NewResourceLabels[*omni.MachineStatus](machineID)
+		}
+
+		if err := deleteMachineRequest(ctx, r, request, machine); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// machineRequestsUsage returns the machine requests whose machines are in a cluster, and the ones whose machines are control planes.
+func machineRequestsUsage(machineRequests []*infra.MachineRequest, machineStatuses map[resource.ID]*machineStatusLabels) (inUse, isCp map[resource.ID]struct{}) {
+	inUse = make(map[resource.ID]struct{}, len(machineStatuses))
+	isCp = make(map[resource.ID]struct{}, len(machineStatuses))
 
 	for _, res := range machineRequests {
 		machineID, ok := res.Metadata().Labels().Get(omni.LabelMachine)
@@ -209,53 +306,7 @@ func scaleDown(ctx context.Context, r controller.ReaderWriter, machineRequests [
 		}
 	}
 
-	compareFlags := func(flags map[resource.ID]struct{}, a, b *infra.MachineRequest) int {
-		_, aflag := flags[a.Metadata().ID()]
-		_, bflag := flags[b.Metadata().ID()]
-
-		if aflag && !bflag {
-			return 1
-		}
-
-		if bflag && !aflag {
-			return -1
-		}
-
-		return 0
-	}
-
-	// sort by in use first, then if both are in use compare by the role, control planes should go last
-	// the last check is by the creation time
-	slices.SortFunc(machineRequests, func(a, b *infra.MachineRequest) int {
-		if val := compareFlags(inUse, a, b); val != 0 {
-			return val
-		}
-
-		if val := compareFlags(isCp, a, b); val != 0 {
-			return val
-		}
-
-		return a.Metadata().Created().Compare(b.Metadata().Created())
-	})
-
-	for i, request := range machineRequests {
-		if i >= count {
-			return nil
-		}
-
-		var machine *machineStatusLabels
-
-		machineID, ok := request.Metadata().Labels().Get(omni.LabelMachine)
-		if ok {
-			machine = system.NewResourceLabels[*omni.MachineStatus](machineID)
-		}
-
-		if err := deleteMachineRequest(ctx, r, request, machine); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return inUse, isCp
 }
 
 func deleteMachineRequest(ctx context.Context, r controller.ReaderWriter, request *infra.MachineRequest, machine *machineStatusLabels) error {

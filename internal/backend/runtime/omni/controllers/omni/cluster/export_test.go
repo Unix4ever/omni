@@ -7,6 +7,20 @@ package cluster
 
 import discoveryv1 "k8s.io/api/discovery/v1"
 
+// ClusterAutoscalerVersion exports clusterAutoscalerVersion for testing.
+var ClusterAutoscalerVersion = clusterAutoscalerVersion
+
+// ClusterAutoscalerKubernetesMinors returns the Kubernetes minor versions of the cluster autoscaler version table.
+func ClusterAutoscalerKubernetesMinors() []uint64 {
+	minors := make([]uint64, 0, len(clusterAutoscalerVersions))
+
+	for _, v := range clusterAutoscalerVersions {
+		minors = append(minors, v.kubernetesMinor)
+	}
+
+	return minors
+}
+
 // OmniAPIAccessRule is a rule of the OmniAPIAccessPolicy, for testing.
 type OmniAPIAccessRule struct {
 	Namespaces []string

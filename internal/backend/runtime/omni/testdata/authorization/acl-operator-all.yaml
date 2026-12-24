@@ -413,6 +413,21 @@ resources:
       all resources not in cluster-a: {list: denied, watch: denied}
 
   - types:
+      - MachineSetScaleRequests.omni.sidero.dev # varies by situation, see cases
+    cases:
+      a resource in cluster-a: {get: allowed, watch: allowed, create: allowed, update: allowed, destroy: denied}
+      a resource in cluster-b: {get: allowed, watch: allowed, create: allowed, update: allowed, destroy: denied}
+      a resource of a machine in cluster-a: {get: allowed, watch: allowed, create: allowed, update: allowed, destroy: denied}
+      a resource of a machine in no cluster: {get: denied, watch: denied, create: denied, update: denied, destroy: denied}
+      moving a resource from cluster-a to cluster-b: {move: allowed}
+      a resource which does not exist: {get: denied, watch: denied, create: denied, update: denied, destroy: denied}
+      all resources: {list: allowed, watch: allowed}
+      all resources in cluster-a: {list: allowed, watch: allowed}
+      all resources in cluster-b: {list: allowed, watch: allowed}
+      all resources in cluster-a or cluster-b: {list: allowed, watch: allowed}
+      all resources not in cluster-a: {list: allowed, watch: allowed}
+
+  - types:
       - MetalPlatformConfigs.omni.sidero.dev # varies by situation, see cases
     cases:
       the resource "metal": {get: allowed, watch: unsupported, create: denied, update: denied, destroy: denied}

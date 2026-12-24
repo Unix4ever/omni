@@ -20,7 +20,7 @@ func TestOmniAPIAccessPolicyCheck(t *testing.T) {
 
 	policy := cluster.OmniAPIAccessPolicyFromRules(
 		cluster.OmniAPIAccessRule{Namespaces: []string{"monitoring", "ci"}, Roles: []string{"cluster-viewer", "talos-upgrader"}},
-		cluster.OmniAPIAccessRule{Namespaces: []string{"kube-system"}, Roles: []string{"kubernetes-upgrader"}},
+		cluster.OmniAPIAccessRule{Namespaces: []string{"kube-system"}, Roles: []string{"cluster-autoscaler"}},
 	)
 
 	assert.True(t, policy.Active())
@@ -34,13 +34,13 @@ func TestOmniAPIAccessPolicyCheck(t *testing.T) {
 	}{
 		{name: "allowed", namespace: "monitoring", roles: []string{"cluster-viewer"}},
 		{name: "all allowed roles", namespace: "ci", roles: []string{"cluster-viewer", "talos-upgrader"}},
-		{name: "second rule", namespace: "kube-system", roles: []string{"kubernetes-upgrader"}},
+		{name: "cluster autoscaler", namespace: "kube-system", roles: []string{"cluster-autoscaler"}},
 		{name: "no roles", namespace: "monitoring", err: "no roles requested"},
 		{name: "namespace", namespace: "default", roles: []string{"cluster-viewer"}, err: `not allowed in the namespace "default"`},
 		{name: "role", namespace: "monitoring", roles: []string{"cluster-viewer", "kubernetes-upgrader"}, err: "are not allowed in the namespace"},
-		// the rules don't mix: the kubernetes-upgrader role is allowed only in kube-system
+		// the rules don't mix: the cluster autoscaler role is allowed only in kube-system
 		{name: "rules don't mix", namespace: "kube-system", roles: []string{"cluster-viewer"}, err: "are not allowed in the namespace"},
-		{name: "role from another rule", namespace: "monitoring", roles: []string{"kubernetes-upgrader"}, err: "are not allowed in the namespace"},
+		{name: "role from another rule", namespace: "monitoring", roles: []string{"cluster-autoscaler"}, err: "are not allowed in the namespace"},
 		// never allowed, even if the policy lists them
 		{name: "kubernetes user", namespace: "monitoring", roles: []string{"kubernetes-user"}, err: `role "kubernetes-user" can't be given`},
 		{name: "cluster manager", namespace: "monitoring", roles: []string{"cluster-manager"}, err: `role "cluster-manager" can't be given`},

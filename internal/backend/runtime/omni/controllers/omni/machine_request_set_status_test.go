@@ -509,3 +509,120 @@ func TestInfraProviderDeletion(t *testing.T) {
 		require.NoError(t, st.TeardownAndDestroy(ctx, machineRequestSet.Metadata()))
 	})
 }
+
+// TestMachineRequestSetStatusPendingDeletion checks that the machine requests picked by the cluster autoscaler are removed
+// instead of any other request, and only after their machines have left the cluster.
+func TestMachineRequestSetStatusPendingDeletion(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	t.Cleanup(cancel)
+
+	testutils.WithRuntime(
+		ctx, t, testutils.TestOptions{},
+		func(_ context.Context, tc testutils.TestContext) {
+			require.NoError(t, tc.Runtime.RegisterQController(omnictrl.NewMachineRequestSetStatusController()))
+		},
+		func(ctx context.Context, tc testutils.TestContext) {
+			st := tc.State
+
+			const setID = "autoscaled"
+
+			createRequest := func(id, machineID string) {
+				request := infra.NewMachineRequest(id)
+				request.Metadata().Labels().Set(omni.LabelMachineRequestSet, setID)
+
+				require.NoError(t, st.Create(ctx, request))
+
+				if machineID == "" {
+					return
+				}
+
+				// the machine of the request is in the cluster
+				labels := system.NewResourceLabels[*omni.MachineStatus](machineID)
+				labels.Metadata().Labels().Set(omni.LabelMachineRequest, id)
+				labels.Metadata().Labels().Set(omni.LabelCluster, "cluster")
+
+				require.NoError(t, st.Create(ctx, labels))
+			}
+
+			createRequest("running-1", "machine-1")
+			createRequest("running-2", "machine-2")
+			createRequest("provisioning", "")
+
+			rmock.Mock[*omni.MachineRequestSet](ctx, t, st, options.WithID(setID), options.Modify(func(r *omni.MachineRequestSet) error {
+				r.TypedSpec().Value.ProviderId = "test"
+				r.TypedSpec().Value.MachineCount = 3
+
+				return nil
+			}))
+
+			rtestutils.AssertResources(ctx, t, st, []string{"machine-1", "machine-2"}, func(r *system.ResourceLabels[*omni.MachineStatus], assertion *assert.Assertions) {
+				assertion.True(r.Metadata().Finalizers().Has(omnictrl.MachineRequestSetStatusControllerName))
+			})
+
+			// the cluster autoscaler deletes the node of running-2
+			scaleRequest := omni.NewMachineSetScaleRequest(setID)
+			scaleRequest.TypedSpec().Value.TargetCount = 2
+			scaleRequest.TypedSpec().Value.DeleteRequestIds = []string{"running-2"}
+
+			require.NoError(t, st.Create(ctx, scaleRequest))
+
+			_, err := safe.StateUpdateWithConflicts(ctx, st, omni.NewMachineRequestSet(setID).Metadata(), func(r *omni.MachineRequestSet) error {
+				r.TypedSpec().Value.MachineCount = 2
+
+				return nil
+			})
+			require.NoError(t, err)
+
+			// the marked request waits for its machine to leave the cluster, no other request is removed in its place
+			time.Sleep(300 * time.Millisecond)
+
+			rtestutils.AssertResources(ctx, t, st, []string{"running-1", "running-2", "provisioning"}, func(r *infra.MachineRequest, assertion *assert.Assertions) {
+				assertion.Equal(resource.PhaseRunning, r.Metadata().Phase())
+			})
+
+			// the machine set node controller removed the machine from the cluster
+			_, err = safe.StateUpdateWithConflicts(ctx, st, system.NewResourceLabels[*omni.MachineStatus]("machine-2").Metadata(),
+				func(r *system.ResourceLabels[*omni.MachineStatus]) error {
+					r.Metadata().Labels().Delete(omni.LabelCluster)
+
+					return nil
+				},
+			)
+			require.NoError(t, err)
+
+			rtestutils.AssertNoResource[*infra.MachineRequest](ctx, t, st, "running-2")
+			rtestutils.AssertResources(ctx, t, st, []string{"running-1", "provisioning"}, func(r *infra.MachineRequest, assertion *assert.Assertions) {
+				assertion.Equal(resource.PhaseRunning, r.Metadata().Phase())
+			})
+
+			// a request picked without lowering the count is not removed
+			_, err = safe.StateUpdateWithConflicts(ctx, st, scaleRequest.Metadata(), func(r *omni.MachineSetScaleRequest) error {
+				r.TypedSpec().Value.DeleteRequestIds = []string{"running-2", "provisioning"}
+
+				return nil
+			})
+			require.NoError(t, err)
+
+			time.Sleep(300 * time.Millisecond)
+
+			rtestutils.AssertResources(ctx, t, st, []string{"running-1", "provisioning"}, func(r *infra.MachineRequest, assertion *assert.Assertions) {
+				assertion.Equal(resource.PhaseRunning, r.Metadata().Phase())
+			})
+
+			// once the count is lowered, the picked request goes first, even though it is newer than the others
+			_, err = safe.StateUpdateWithConflicts(ctx, st, omni.NewMachineRequestSet(setID).Metadata(), func(r *omni.MachineRequestSet) error {
+				r.TypedSpec().Value.MachineCount = 1
+
+				return nil
+			})
+			require.NoError(t, err)
+
+			rtestutils.AssertNoResource[*infra.MachineRequest](ctx, t, st, "provisioning")
+			rtestutils.AssertResources(ctx, t, st, []string{"running-1"}, func(r *infra.MachineRequest, assertion *assert.Assertions) {
+				assertion.Equal(resource.PhaseRunning, r.Metadata().Phase())
+			})
+		},
+	)
+}

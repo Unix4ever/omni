@@ -129,12 +129,18 @@ func NewController(clientFactory ClientFactory, opts Options) *Controller {
 		},
 		qtransform.WithExtraMappedInput[*omni.Cluster](
 			qtransform.MapperFuncFromTyped[*omni.Cluster](func(ctx context.Context, _ *zap.Logger, r controller.QRuntime, res *omni.Cluster) ([]resource.Pointer, error) {
-				serviceAccounts, err := safe.ReaderListAll[*omni.ClusterServiceAccount](ctx, r, state.WithLabelQuery(resource.LabelEqual(omni.LabelCluster, res.Metadata().ID())))
-				if err != nil {
-					return nil, err
+				return mapCluster(ctx, r, res.Metadata().ID())
+			}),
+		),
+		// a cluster with autoscaled machine sets allows the service account of the cluster autoscaler
+		qtransform.WithExtraMappedInput[*omni.MachineSet](
+			qtransform.MapperFuncFromTyped[*omni.MachineSet](func(ctx context.Context, _ *zap.Logger, r controller.QRuntime, res *omni.MachineSet) ([]resource.Pointer, error) {
+				clusterID, ok := res.Metadata().Labels().Get(omni.LabelCluster)
+				if !ok {
+					return nil, nil
 				}
 
-				return slices.Collect(serviceAccounts.Pointers()), nil
+				return mapCluster(ctx, r, clusterID)
 			}),
 		),
 		// the other controllers keep finalizers on these resources, so the teardown takes several passes
@@ -154,6 +160,16 @@ func NewController(clientFactory ClientFactory, opts Options) *Controller {
 		),
 		qtransform.WithConcurrency(4),
 	)
+}
+
+// mapCluster returns the service accounts requested from the cluster.
+func mapCluster(ctx context.Context, r controller.Reader, clusterID resource.ID) ([]resource.Pointer, error) {
+	serviceAccounts, err := safe.ReaderListAll[*omni.ClusterServiceAccount](ctx, r, state.WithLabelQuery(resource.LabelEqual(omni.LabelCluster, clusterID)))
+	if err != nil {
+		return nil, err
+	}
+
+	return slices.Collect(serviceAccounts.Pointers()), nil
 }
 
 func (ctrl *clusterServiceAccountController) transform(ctx context.Context, r controller.ReaderWriter, logger *zap.Logger,
@@ -262,7 +278,7 @@ func (ctrl *clusterServiceAccountController) policy(ctx context.Context, r contr
 		return cluster.OmniAPIAccessPolicy{}, err
 	}
 
-	return cluster.NewOmniAPIAccessPolicy(clusterRes), nil
+	return cluster.LoadOmniAPIAccessPolicy(ctx, r, clusterRes)
 }
 
 // currentKeyValid reports whether the workload can keep using the key in the Secret.

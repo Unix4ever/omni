@@ -18,8 +18,10 @@ import (
 	"github.com/cosi-project/runtime/pkg/resource/kvutils"
 	"github.com/cosi-project/runtime/pkg/resource/rtestutils"
 	"github.com/cosi-project/runtime/pkg/safe"
+	"github.com/cosi-project/runtime/pkg/state"
 	"github.com/google/uuid"
 	"github.com/siderolabs/gen/optional"
+	"github.com/siderolabs/gen/xslices"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -35,6 +37,14 @@ type MachineSetNodeSuite struct {
 	OmniSuite
 
 	machinesOffset int
+}
+
+// SetupTest restarts the machine numbering: each test gets a new state, and the tests rely on
+// the machines being allocated in the order they were created, which is the order of the IDs while they have one digit.
+func (suite *MachineSetNodeSuite) SetupTest() {
+	suite.OmniSuite.SetupTest()
+
+	suite.machinesOffset = 0
 }
 
 func newMachineClass(selectors ...string) *omni.MachineClass {
@@ -424,6 +434,164 @@ func (suite *MachineSetNodeSuite) TestScaleDownSkipsLockedMachines() {
 	rtestutils.AssertNoResource[*omni.MachineSetNode](ctx, suite.T(), suite.state, lockedID)
 }
 
+func (suite *MachineSetNodeSuite) TestAutoscaled() {
+	suite.startRuntime()
+
+	ctx, cancel := context.WithTimeout(suite.ctx, time.Second*10)
+	defer cancel()
+
+	suite.Require().NoError(suite.runtime.RegisterQController(omnictrl.NewMachineSetNodeController()))
+	suite.Require().NoError(suite.runtime.RegisterQController(omnictrl.NewLabelsExtractorController[*omni.MachineStatus]()))
+	suite.Require().NoError(suite.runtime.RegisterQController(destroy.NewController[*omni.MachineSetNode](optional.Some[uint](4))))
+
+	cluster := omni.NewCluster("cluster-autoscaled")
+	cluster.TypedSpec().Value.TalosVersion = "1.6.0"
+	suite.Require().NoError(suite.state.Create(ctx, cluster))
+
+	machineClass := omni.NewMachineClass("autoscaled")
+	machineClass.TypedSpec().Value.AutoProvision = &specs.MachineClassSpec_Provision{ProviderId: "test"}
+	suite.Require().NoError(suite.state.Create(ctx, machineClass))
+
+	const machineSetID = "set-autoscaled"
+
+	machineLabels := func(requestID string) map[string]string {
+		return map[string]string{
+			omni.LabelMachineRequestSet:            machineSetID,
+			omni.LabelMachineRequest:               requestID,
+			omni.MachineStatusLabelAvailable:       "",
+			omni.MachineStatusLabelConnected:       "",
+			omni.MachineStatusLabelReadyToUse:      "",
+			omni.MachineStatusLabelReportingEvents: "",
+		}
+	}
+
+	requestIDs := []string{"request-0", "request-1", "request-2"}
+
+	for _, id := range requestIDs {
+		suite.Require().NoError(suite.state.Create(ctx, infra.NewMachineRequest(id)))
+	}
+
+	machines := suite.createMachines(machineLabels(requestIDs[0]), machineLabels(requestIDs[1]), machineLabels(requestIDs[2]))
+
+	machineIDs := make([]string, 0, len(machines))
+	for _, machine := range machines {
+		machineIDs = append(machineIDs, machine.Metadata().ID())
+	}
+
+	machineSet := omni.NewMachineSet(machineSetID)
+	machineSet.Metadata().Labels().Set(omni.LabelCluster, cluster.Metadata().ID())
+	machineSet.Metadata().Labels().Set(omni.LabelWorkerRole, "")
+	machineSet.TypedSpec().Value.MachineAllocation = &specs.MachineSetSpec_MachineAllocation{
+		Name:           machineClass.Metadata().ID(),
+		AllocationType: specs.MachineSetSpec_MachineAllocation_Auto,
+		Autoscaling: &specs.MachineSetSpec_MachineAllocation_Autoscaling{
+			MinCount: 1,
+			MaxCount: 2,
+		},
+	}
+	suite.Require().NoError(suite.state.Create(ctx, machineSet))
+
+	countNodes := func() int {
+		list, err := safe.StateListAll[*omni.MachineSetNode](ctx, suite.state, state.WithLabelQuery(resource.LabelEqual(omni.LabelMachineSet, machineSetID)))
+		suite.Require().NoError(err)
+
+		return list.Len()
+	}
+
+	// no scale request yet: nothing is allocated
+	time.Sleep(200 * time.Millisecond)
+	suite.Require().Zero(countNodes())
+
+	// the requested count is clamped to the max
+	scaleRequest := omni.NewMachineSetScaleRequest(machineSetID)
+	scaleRequest.TypedSpec().Value.TargetCount = 5
+	suite.Require().NoError(suite.state.Create(ctx, scaleRequest))
+
+	suite.Require().EventuallyWithT(func(collect *assert.CollectT) {
+		assert.Equal(collect, 2, countNodes())
+	}, 5*time.Second, 50*time.Millisecond)
+
+	time.Sleep(200 * time.Millisecond)
+	suite.Require().Equal(2, countNodes())
+
+	nodes, err := safe.StateListAll[*omni.MachineSetNode](ctx, suite.state, state.WithLabelQuery(resource.LabelEqual(omni.LabelMachineSet, machineSetID)))
+	suite.Require().NoError(err)
+
+	nodeIDs := xslices.Map(slices.Collect(nodes.All()), func(n *omni.MachineSetNode) string { return n.Metadata().ID() })
+
+	// the machine request ID is copied to the machine set node, it becomes the provider ID of the node
+	for node := range nodes.All() {
+		requestID, ok := node.Metadata().Labels().Get(omni.LabelMachineRequest)
+		suite.Require().True(ok)
+		suite.Require().Equal(requestIDs[slices.Index(machineIDs, node.Metadata().ID())], requestID)
+	}
+
+	// the cluster autoscaler picks the newest node for the removal: exactly that node is removed
+	picked := nodeIDs[len(nodeIDs)-1]
+	kept := nodeIDs[0]
+
+	pickedRequest := requestIDs[slices.Index(machineIDs, picked)]
+
+	_, err = safe.StateUpdateWithConflicts(ctx, suite.state, scaleRequest.Metadata(), func(res *omni.MachineSetScaleRequest) error {
+		res.TypedSpec().Value.TargetCount = 1
+		res.TypedSpec().Value.DeleteRequestIds = []string{pickedRequest}
+
+		return nil
+	})
+	suite.Require().NoError(err)
+
+	rtestutils.AssertNoResource[*omni.MachineSetNode](ctx, suite.T(), suite.state, picked)
+	rtestutils.AssertResource(ctx, suite.T(), suite.state, kept, func(res *omni.MachineSetNode, assert *assert.Assertions) {
+		assert.Equal(resource.PhaseRunning, res.Metadata().Phase())
+	})
+
+	time.Sleep(200 * time.Millisecond)
+	suite.Require().Equal(1, countNodes(), "the removed node must not be replaced")
+
+	// a pick without lowering the count removes nothing
+	keptRequest := requestIDs[slices.Index(machineIDs, kept)]
+
+	_, err = safe.StateUpdateWithConflicts(ctx, suite.state, scaleRequest.Metadata(), func(res *omni.MachineSetScaleRequest) error {
+		res.TypedSpec().Value.DeleteRequestIds = []string{pickedRequest, keptRequest}
+
+		return nil
+	})
+	suite.Require().NoError(err)
+
+	time.Sleep(200 * time.Millisecond)
+
+	rtestutils.AssertResource(ctx, suite.T(), suite.state, kept, func(res *omni.MachineSetNode, assert *assert.Assertions) {
+		assert.Equal(resource.PhaseRunning, res.Metadata().Phase())
+	})
+}
+
+func TestSortFunctionPendingDeletion(t *testing.T) {
+	t.Parallel()
+
+	machineStatuses := map[resource.ID]*system.ResourceLabels[*omni.MachineStatus]{}
+	machineSetNodes := make([]*omni.MachineSetNode, 0, 3)
+
+	for i := range 3 {
+		id := strconv.Itoa(i)
+
+		machineStatuses[id] = system.NewResourceLabels[*omni.MachineStatus](id)
+
+		machineSetNode := omni.NewMachineSetNode(id, omni.NewMachineSet("ms"))
+		machineSetNode.Metadata().SetCreated(time.Now().Add(time.Duration(i) * time.Second))
+
+		machineSetNodes = append(machineSetNodes, machineSetNode)
+	}
+
+	// the disconnected machines normally go first, the cluster autoscaler pick goes before them
+	machineStatuses["0"].Metadata().Labels().Set(omni.MachineStatusLabelDisconnected, "")
+	machineSetNodes[2].Metadata().Labels().Set(omni.LabelMachineRequest, "request-2")
+
+	slices.SortStableFunc(machineSetNodes, omnictrl.GetMachineSetNodeSortFunction(machineStatuses, map[string]struct{}{"request-2": {}}))
+
+	require.Equal(t, "2", machineSetNodes[0].Metadata().ID())
+	require.Equal(t, "0", machineSetNodes[1].Metadata().ID())
+}
+
 func TestSortFunction(t *testing.T) {
 	machineStatuses := map[resource.ID]*system.ResourceLabels[*omni.MachineStatus]{}
 	machineSetNodes := make([]*omni.MachineSetNode, 0, 10)
@@ -439,7 +607,7 @@ func TestSortFunction(t *testing.T) {
 		machineSetNodes = append(machineSetNodes, machineSetNode)
 	}
 
-	slices.SortStableFunc(machineSetNodes, omnictrl.GetMachineSetNodeSortFunction(machineStatuses))
+	slices.SortStableFunc(machineSetNodes, omnictrl.GetMachineSetNodeSortFunction(machineStatuses, nil))
 
 	require := require.New(t)
 
@@ -449,11 +617,11 @@ func TestSortFunction(t *testing.T) {
 
 	machineStatuses["9"].Metadata().Labels().Set(omni.MachineStatusLabelDisconnected, "")
 
-	slices.SortStableFunc(machineSetNodes, omnictrl.GetMachineSetNodeSortFunction(machineStatuses))
+	slices.SortStableFunc(machineSetNodes, omnictrl.GetMachineSetNodeSortFunction(machineStatuses, nil))
 
 	machineStatuses["2"].Metadata().Labels().Set(omni.MachineStatusLabelDisconnected, "")
 
-	slices.SortStableFunc(machineSetNodes, omnictrl.GetMachineSetNodeSortFunction(machineStatuses))
+	slices.SortStableFunc(machineSetNodes, omnictrl.GetMachineSetNodeSortFunction(machineStatuses, nil))
 
 	require.Equal("2", machineSetNodes[0].Metadata().ID())
 	require.Equal("9", machineSetNodes[1].Metadata().ID())
